@@ -1,77 +1,71 @@
 import os
 
-import numpy as np
-from fastapi import FastAPI
-from fastapi import HTTPException
 from dotenv import load_dotenv
-from openai import AsyncOpenAI
-from pydantic import BaseModel, Field
+from fastapi import Depends, FastAPI, HTTPException
+
+from app.chunker import TextChunker
+from app.llm import LLMClient
+from app.schemas import (
+    IngestRequest,
+    IngestResponse,
+    QueryRequest,
+    QueryResponse,
+    QuerySource,
+)
+from app.store import InMemoryVectorStore, StoredChunk
 
 load_dotenv()
 
 app = FastAPI()
-client = AsyncOpenAI(
+store = InMemoryVectorStore()
+chunker = TextChunker()
+llm = LLMClient(
     api_key=os.environ["OPENAI_API_KEY"],
     base_url=os.environ["OPENAI_BASE_URL"],
+    embed_model=os.environ["EMBED_MODEL"],
+    chat_model=os.environ["CHAT_MODEL"],
 )
 
-chunks: list[dict] = []
+
+def get_store() -> InMemoryVectorStore:
+    return store
 
 
-class IngestRequest(BaseModel):
-    doc_id: str = Field(min_length=1)
-    text: str = Field(min_length=1)
+def get_chunker() -> TextChunker:
+    return chunker
 
 
-class QueryRequest(BaseModel):
-    question: str = Field(min_length=1)
-    top_k: int = Field(default=3, ge=1, le=10)
-
-
-class IngestResponse(BaseModel):
-    doc_id: str
-    chunks_added: int
-
-
-class QuerySource(BaseModel):
-    doc_id: str
-    chunk_index: int
-    score: float
-    text: str
-
-
-class QueryResponse(BaseModel):
-    answer: str
-    sources: list[QuerySource]
+def get_llm() -> LLMClient:
+    return llm
 
 
 @app.get("/health")
-def health():
-    return {"status": "ok", "chunks_indexed": len(chunks)}
+def health(
+    store: InMemoryVectorStore = Depends(get_store),
+):
+    return {"status": "ok", "chunks_indexed": store.count()}
 
 
 @app.post("/ingest")
-async def ingest(body: IngestRequest) -> IngestResponse:
-    text_chunks = [
-        body.text[index:index + 300]
-        for index in range(0, len(body.text), 300)
-    ]
-    embedding_response = await client.embeddings.create(
-        model=os.environ["EMBED_MODEL"],
-        input=text_chunks,
-    )
-    chunks.extend(
-        {
-            "doc_id": body.doc_id,
-            "text": chunk,
-            "chunk_index": index,
-            "embedding": np.array(
-                embedding_response.data[index].embedding,
-                dtype=np.float32,
-            ),
-        }
-        for index, chunk in enumerate(text_chunks)
-    )
+async def ingest(
+    body: IngestRequest,
+    store: InMemoryVectorStore = Depends(get_store),
+    chunker: TextChunker = Depends(get_chunker),
+    llm: LLMClient = Depends(get_llm),
+) -> IngestResponse:
+    text_chunks = chunker.split(body.text)
+    embeddings = await llm.embed(text_chunks)
+    store.add([
+        StoredChunk(
+            doc_id=body.doc_id,
+            chunk_index=index,
+            text=text,
+            embedding=embedding,
+        )
+        for index, (text, embedding) in enumerate(
+            zip(text_chunks, embeddings, strict=True)
+        )
+    ])
     return IngestResponse(
         doc_id=body.doc_id,
         chunks_added=len(text_chunks),
@@ -79,72 +73,31 @@ async def ingest(body: IngestRequest) -> IngestResponse:
 
 
 @app.post("/query")
-async def query(body: QueryRequest) -> QueryResponse:
-    if not chunks:
+async def query(
+    body: QueryRequest,
+    store: InMemoryVectorStore = Depends(get_store),
+    llm: LLMClient = Depends(get_llm),
+) -> QueryResponse:
+    if store.count() == 0:
         raise HTTPException(
             status_code=400,
             detail="No documents indexed yet",
         )
 
-    embedding_response = await client.embeddings.create(
-        model=os.environ["EMBED_MODEL"],
-        input=[body.question],
-    )
-    query_embedding = np.array(
-        embedding_response.data[0].embedding,
-        dtype=np.float32,
-    )
-    query_norm = np.linalg.norm(query_embedding)
-
-    scored_chunks = []
-    for chunk in chunks:
-        chunk_embedding = chunk["embedding"]
-        chunk_norm = np.linalg.norm(chunk_embedding)
-        denominator = query_norm * chunk_norm
-        score = (
-            float(np.dot(query_embedding, chunk_embedding) / denominator)
-            if denominator != 0
-            else 0.0
-        )
-        scored_chunks.append((score, chunk))
-
-    ranked_chunks = sorted(
-        scored_chunks,
-        key=lambda item: item[0],
-        reverse=True,
-    )
-    top_chunks = [
-        chunk
-        for _, chunk in ranked_chunks[:body.top_k]
-    ]
+    query_embedding = (await llm.embed([body.question]))[0]
+    top_ranked = store.search(query_embedding, body.top_k)
     context = "\n\n".join(
-        f"[{chunk['doc_id']}:{chunk['chunk_index']}]\n{chunk['text']}"
-        for chunk in top_chunks
+        f"[{chunk.doc_id}:{chunk.chunk_index}]\n{chunk.text}"
+        for _, chunk in top_ranked
     )
-    chat_response = await client.chat.completions.create(
-        model=os.environ["CHAT_MODEL"],
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Answer the question using only the provided context. "
-                    "If the context does not contain the answer, say so."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"Context:\n{context}\n\nQuestion:\n{body.question}",
-            },
-        ],
-    )
-    answer = chat_response.choices[0].message.content or ""
+    answer = await llm.generate(body.question, context)
     sources = [
         QuerySource(
-            doc_id=chunk["doc_id"],
-            chunk_index=chunk["chunk_index"],
+            doc_id=chunk.doc_id,
+            chunk_index=chunk.chunk_index,
             score=score,
-            text=chunk["text"],
+            text=chunk.text,
         )
-        for score, chunk in ranked_chunks[:body.top_k]
+        for score, chunk in top_ranked
     ]
     return QueryResponse(answer=answer, sources=sources)
