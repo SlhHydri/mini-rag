@@ -1,6 +1,9 @@
 import numpy as np
-from fastapi import HTTPException
 from openai import AsyncOpenAI, OpenAIError
+
+
+class LLMError(Exception):
+    pass
 
 
 class LLMClient:
@@ -25,10 +28,7 @@ class LLMClient:
                 input=texts,
             )
         except OpenAIError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail="Upstream LLM error",
-            ) from exc
+            raise LLMError("Upstream LLM error") from exc
 
         return [
             np.array(item.embedding, dtype=np.float32)
@@ -56,9 +56,6 @@ class LLMClient:
                 ],
             )
         except OpenAIError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail="Upstream LLM error",
-            ) from exc
+            raise LLMError("Upstream LLM error") from exc
 
         return response.choices[0].message.content or ""

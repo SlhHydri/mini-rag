@@ -1,10 +1,12 @@
 import os
+from functools import lru_cache
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 
 from app.chunker import TextChunker
-from app.llm import LLMClient
+from app.llm import LLMClient, LLMError
 from app.schemas import (
     IngestRequest,
     IngestResponse,
@@ -19,12 +21,14 @@ load_dotenv()
 app = FastAPI()
 store = InMemoryVectorStore()
 chunker = TextChunker()
-llm = LLMClient(
-    api_key=os.environ["OPENAI_API_KEY"],
-    base_url=os.environ["OPENAI_BASE_URL"],
-    embed_model=os.environ["EMBED_MODEL"],
-    chat_model=os.environ["CHAT_MODEL"],
-)
+
+
+@app.exception_handler(LLMError)
+async def llm_error_handler(_, exc: LLMError):
+    return JSONResponse(
+        status_code=502,
+        content={"detail": str(exc)},
+    )
 
 
 def get_store() -> InMemoryVectorStore:
@@ -35,8 +39,14 @@ def get_chunker() -> TextChunker:
     return chunker
 
 
+@lru_cache
 def get_llm() -> LLMClient:
-    return llm
+    return LLMClient(
+        api_key=os.environ["OPENAI_API_KEY"],
+        base_url=os.environ["OPENAI_BASE_URL"],
+        embed_model=os.environ["EMBED_MODEL"],
+        chat_model=os.environ["CHAT_MODEL"],
+    )
 
 
 @app.get("/health")
