@@ -1,5 +1,5 @@
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 app = FastAPI()
 
@@ -7,13 +7,18 @@ chunks: list[dict] = []
 
 
 class IngestRequest(BaseModel):
-    doc_id: str
-    text: str
+    doc_id: str = Field(min_length=1)
+    text: str = Field(min_length=1)
 
 
 class QueryRequest(BaseModel):
-    question: str
-    top_k: int = 3
+    question: str = Field(min_length=1)
+    top_k: int = Field(default=3, ge=1, le=10)
+
+
+class IngestResponse(BaseModel):
+    doc_id: str
+    chunks_added: int
 
 
 @app.get("/health")
@@ -22,13 +27,16 @@ def health():
 
 
 @app.post("/ingest")
-def ingest(body: IngestRequest):
+def ingest(body: IngestRequest) -> IngestResponse:
     text_chunks = [
         body.text[index:index + 300]
         for index in range(0, len(body.text), 300)
     ]
     chunks.extend(
-        {"doc_id": body.doc_id, "text": chunk}
-        for chunk in text_chunks
+        {"doc_id": body.doc_id, "text": chunk, "chunk_index": index}
+        for index, chunk in enumerate(text_chunks)
     )
-    return {"doc_id": body.doc_id, "chunks_added": len(text_chunks)}
+    return IngestResponse(
+        doc_id=body.doc_id,
+        chunks_added=len(text_chunks),
+    )
