@@ -1,10 +1,13 @@
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from qdrant_client import QdrantClient
 
 from app.chunker import TextChunker
+from app.hybrid_store import HybridVectorStore
 from app.llm import LLMError
 from app.main import app, get_llm, get_store
+from app.rrf import rrf_fuse
 from app.store import InMemoryVectorStore, StoredChunk
 
 
@@ -71,6 +74,41 @@ def test_store_ranks_closest_vector_first():
     )
 
     assert ranked[0][1] is closest
+
+
+def test_rrf_fuse_rewards_document_in_both_lists():
+    fused = rrf_fuse([
+        ["both", "solo"],
+        ["both", "other"],
+        ["solo", "both"],
+    ])
+
+    assert fused[0][0] == "both"
+
+
+def test_hybrid_store_boosts_exact_keyword_match():
+    store = HybridVectorStore(QdrantClient(":memory:"))
+    common = StoredChunk(
+        doc_id="common",
+        chunk_index=0,
+        text="shared words",
+        embedding=np.array([1.0, 0.0], dtype=np.float32),
+    )
+    exact = StoredChunk(
+        doc_id="exact",
+        chunk_index=0,
+        text="shared words exactkeyword",
+        embedding=np.array([1.0, 0.0], dtype=np.float32),
+    )
+    store.add([common, exact])
+
+    ranked = store.search(
+        np.array([1.0, 0.0], dtype=np.float32),
+        top_k=2,
+        query_text="exactkeyword",
+    )
+
+    assert ranked[0][1] is exact
 
 
 def test_ingest_and_query_flow(client):

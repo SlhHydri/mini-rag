@@ -22,6 +22,7 @@ class InMemoryVectorStore:
         self,
         query_embedding: np.ndarray,
         top_k: int,
+        query_text: str | None = None,
     ) -> list[tuple[float, StoredChunk]]:
         query_norm = np.linalg.norm(query_embedding)
         scored_chunks: list[tuple[float, StoredChunk]] = []

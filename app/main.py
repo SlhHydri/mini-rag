@@ -4,8 +4,10 @@ from functools import lru_cache
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
+from qdrant_client import QdrantClient
 
 from app.chunker import TextChunker
+from app.hybrid_store import HybridVectorStore
 from app.llm import LLMClient, LLMError
 from app.schemas import (
     IngestRequest,
@@ -14,12 +16,12 @@ from app.schemas import (
     QueryResponse,
     QuerySource,
 )
-from app.store import InMemoryVectorStore, StoredChunk
+from app.store import StoredChunk
 
 load_dotenv()
 
 app = FastAPI()
-store = InMemoryVectorStore()
+store = HybridVectorStore(QdrantClient(":memory:"))
 chunker = TextChunker()
 
 
@@ -31,7 +33,7 @@ async def llm_error_handler(_, exc: LLMError):
     )
 
 
-def get_store() -> InMemoryVectorStore:
+def get_store() -> HybridVectorStore:
     return store
 
 
@@ -51,7 +53,7 @@ def get_llm() -> LLMClient:
 
 @app.get("/health")
 def health(
-    store: InMemoryVectorStore = Depends(get_store),
+    store: HybridVectorStore = Depends(get_store),
 ):
     return {"status": "ok", "chunks_indexed": store.count()}
 
@@ -59,7 +61,7 @@ def health(
 @app.post("/ingest")
 async def ingest(
     body: IngestRequest,
-    store: InMemoryVectorStore = Depends(get_store),
+    store: HybridVectorStore = Depends(get_store),
     chunker: TextChunker = Depends(get_chunker),
     llm: LLMClient = Depends(get_llm),
 ) -> IngestResponse:
@@ -85,7 +87,7 @@ async def ingest(
 @app.post("/query")
 async def query(
     body: QueryRequest,
-    store: InMemoryVectorStore = Depends(get_store),
+    store: HybridVectorStore = Depends(get_store),
     llm: LLMClient = Depends(get_llm),
 ) -> QueryResponse:
     if store.count() == 0:
@@ -95,7 +97,11 @@ async def query(
         )
 
     query_embedding = (await llm.embed([body.question]))[0]
-    top_ranked = store.search(query_embedding, body.top_k)
+    top_ranked = store.search(
+        query_embedding,
+        body.top_k,
+        body.question,
+    )
     context = "\n\n".join(
         f"[{chunk.doc_id}:{chunk.chunk_index}]\n{chunk.text}"
         for _, chunk in top_ranked
