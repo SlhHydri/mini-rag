@@ -32,7 +32,7 @@ class FailingLLMClient:
 
 @pytest.fixture
 def client():
-    fresh_store = InMemoryVectorStore()
+    fresh_store = HybridVectorStore(QdrantClient(":memory:"))
     app.dependency_overrides[get_store] = lambda: fresh_store
     app.dependency_overrides[get_llm] = lambda: FakeLLMClient()
 
@@ -111,6 +111,92 @@ def test_hybrid_store_boosts_exact_keyword_match():
     assert ranked[0][1] is exact
 
 
+def test_hybrid_store_deduplicates_reingested_chunks():
+    store = HybridVectorStore(QdrantClient(":memory:"))
+    original = StoredChunk(
+        doc_id="doc",
+        chunk_index=0,
+        text="original keyword",
+        embedding=np.array([1.0, 0.0], dtype=np.float32),
+    )
+    updated = StoredChunk(
+        doc_id="doc",
+        chunk_index=0,
+        text="updated keyword",
+        embedding=np.array([1.0, 0.0], dtype=np.float32),
+    )
+    store.add([original])
+    store.add([updated])
+
+    ranked = store.search(
+        np.array([1.0, 0.0], dtype=np.float32),
+        top_k=2,
+        query_text="updated",
+    )
+
+    assert store.count() == 1
+    assert len(ranked) == 1
+    assert ranked[0][1] is updated
+
+
+def test_hybrid_store_overfetches_before_fusion(monkeypatch):
+    client = QdrantClient(":memory:")
+    store = HybridVectorStore(client)
+    chunks = [
+        StoredChunk(
+            doc_id=doc_id,
+            chunk_index=0,
+            text=doc_id,
+            embedding=np.array([1.0, 0.0], dtype=np.float32),
+        )
+        for doc_id in (
+            "dense-first",
+            "dense-second",
+            "shared-third",
+            "bm25-first",
+            "bm25-second",
+        )
+    ]
+    store.add(chunks)
+    query_ids = [store._chunk_id(chunk) for chunk in chunks]
+    qdrant_id_by_chunk_id = {
+        chunk_id: qdrant_id
+        for qdrant_id, chunk_id in store._chunk_ids_by_qdrant_id().items()
+    }
+    qdrant_ids = [qdrant_id_by_chunk_id[chunk_id] for chunk_id in query_ids]
+    received_limit = None
+
+    def fake_query_points(*, limit, **kwargs):
+        nonlocal received_limit
+        received_limit = limit
+        return type(
+            "QueryResponse",
+            (),
+            {
+                "points": [
+                    type("Point", (), {"id": qdrant_id})()
+                    for qdrant_id in qdrant_ids[:3]
+                ]
+            },
+        )()
+
+    monkeypatch.setattr(client, "query_points", fake_query_points)
+    monkeypatch.setattr(
+        store,
+        "_bm25_ids",
+        lambda query_text, candidate_k: query_ids[3:5] + [query_ids[2]],
+    )
+
+    ranked = store.search(
+        np.array([1.0, 0.0], dtype=np.float32),
+        top_k=2,
+        query_text="query",
+    )
+
+    assert received_limit == 20
+    assert ranked[0][1] is chunks[2]
+
+
 def test_ingest_and_query_flow(client):
     ingest_response = client.post(
         "/ingest",
@@ -132,12 +218,11 @@ def test_ingest_and_query_flow(client):
     )
     assert query_response.status_code == 200
     assert query_response.json()["answer"].startswith("Fake answer using:")
-    assert query_response.json()["sources"] == [{
-        "doc_id": "doc",
-        "chunk_index": 0,
-        "score": 1.0,
-        "text": "alpha beta",
-    }]
+    source = query_response.json()["sources"][0]
+    assert source["doc_id"] == "doc"
+    assert source["chunk_index"] == 0
+    assert source["score"] == pytest.approx(2 / 61)
+    assert source["text"] == "alpha beta"
 
 
 def test_query_empty_store_returns_400(client):

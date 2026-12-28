@@ -17,8 +17,7 @@ class HybridVectorStore:
     ) -> None:
         self._client = client
         self._collection_name = collection_name
-        self._chunks: list[StoredChunk] = []
-        self._chunk_ids: list[str] = []
+        self._chunks: dict[str, StoredChunk] = {}
         self._bm25: BM25Okapi | None = None
 
     def add(self, items: list[StoredChunk]) -> None:
@@ -39,6 +38,11 @@ class HybridVectorStore:
             PointStruct(
                 id=str(uuid5(NAMESPACE_URL, self._chunk_id(item))),
                 vector=item.embedding.tolist(),
+                payload={
+                    "doc_id": item.doc_id,
+                    "chunk_index": item.chunk_index,
+                    "text": item.text,
+                },
             )
             for item in items
         ]
@@ -47,11 +51,11 @@ class HybridVectorStore:
             points=points,
         )
 
-        self._chunks.extend(items)
-        self._chunk_ids.extend(self._chunk_id(item) for item in items)
+        for item in items:
+            self._chunks[self._chunk_id(item)] = item
         tokenized_corpus = [
             chunk.text.lower().split()
-            for chunk in self._chunks
+            for chunk in self._chunks.values()
         ]
         self._bm25 = BM25Okapi(tokenized_corpus)
 
@@ -64,25 +68,23 @@ class HybridVectorStore:
         if top_k <= 0 or not self._chunks:
             return []
 
+        candidate_k = max(top_k * 3, 20)
         dense_response = self._client.query_points(
             collection_name=self._collection_name,
             query=query_embedding.tolist(),
-            limit=top_k,
+            limit=candidate_k,
             with_payload=False,
         )
+        chunk_ids_by_qdrant_id = self._chunk_ids_by_qdrant_id()
         dense_ids = [
-            self._chunk_ids_by_qdrant_id()[str(point.id)]
+            chunk_ids_by_qdrant_id[str(point.id)]
             for point in dense_response.points
         ]
 
-        bm25_ids = self._bm25_ids(query_text, top_k)
+        bm25_ids = self._bm25_ids(query_text, candidate_k)
         fused = rrf_fuse([dense_ids, bm25_ids])[:top_k]
-        chunks_by_id = {
-            self._chunk_id(chunk): chunk
-            for chunk in self._chunks
-        }
         return [
-            (score, chunks_by_id[chunk_id])
+            (score, self._chunks[chunk_id])
             for chunk_id, score in fused
         ]
 
@@ -95,12 +97,13 @@ class HybridVectorStore:
 
         scores = self._bm25.get_scores(query_text.lower().split())
         ranked_indexes = np.argsort(-scores, kind="stable")[:top_k]
-        return [self._chunk_ids[index] for index in ranked_indexes]
+        chunk_ids = list(self._chunks)
+        return [chunk_ids[index] for index in ranked_indexes]
 
     def _chunk_ids_by_qdrant_id(self) -> dict[str, str]:
         return {
             str(uuid5(NAMESPACE_URL, chunk_id)): chunk_id
-            for chunk_id in self._chunk_ids
+            for chunk_id in self._chunks
         }
 
     @staticmethod
