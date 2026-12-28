@@ -1,9 +1,13 @@
+import asyncio
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
 
 from app.chunker import TextChunker
+from app.graph import build_rag_graph
 from app.hybrid_store import HybridVectorStore
 from app.llm import LLMError
 from app.main import app, get_llm, get_store
@@ -232,6 +236,50 @@ def test_query_empty_store_returns_400(client):
     )
     assert response.status_code == 400
     assert response.json() == {"detail": "No documents indexed yet"}
+
+
+def test_graph_direct_route_skips_retrieval(monkeypatch):
+    store = HybridVectorStore(QdrantClient(":memory:"))
+    store.add([
+        StoredChunk(
+            doc_id="doc",
+            chunk_index=0,
+            text="indexed context",
+            embedding=np.array([1.0, 0.0], dtype=np.float32),
+        )
+    ])
+
+    search = Mock(side_effect=AssertionError("direct route must not retrieve"))
+    monkeypatch.setattr(store, "search", search)
+    result = asyncio.run(
+        build_rag_graph(store, FakeLLMClient()).ainvoke(
+            {"question": "hello", "top_k": 1, "sources": []}
+        )
+    )
+
+    assert result["route"] == "direct"
+    assert result["sources"] == []
+    search.assert_not_called()
+
+
+def test_graph_rag_route_returns_sources():
+    store = HybridVectorStore(QdrantClient(":memory:"))
+    chunk = StoredChunk(
+        doc_id="doc",
+        chunk_index=0,
+        text="indexed context",
+        embedding=np.array([1.0, 0.0], dtype=np.float32),
+    )
+    store.add([chunk])
+
+    result = asyncio.run(
+        build_rag_graph(store, FakeLLMClient()).ainvoke(
+            {"question": "What is indexed?", "top_k": 1, "sources": []}
+        )
+    )
+
+    assert result["route"] == "rag"
+    assert result["sources"][0][1] is chunk
 
 
 def test_llm_failure_returns_502(client):

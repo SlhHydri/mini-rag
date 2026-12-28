@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from qdrant_client import QdrantClient
 
 from app.chunker import TextChunker
+from app.graph import build_rag_graph
 from app.hybrid_store import HybridVectorStore
 from app.llm import LLMClient, LLMError
 from app.schemas import (
@@ -96,17 +97,13 @@ async def query(
             detail="No documents indexed yet",
         )
 
-    query_embedding = (await llm.embed([body.question]))[0]
-    top_ranked = store.search(
-        query_embedding,
-        body.top_k,
-        body.question,
+    result = await build_rag_graph(store, llm).ainvoke(
+        {
+            "question": body.question,
+            "top_k": body.top_k,
+            "sources": [],
+        }
     )
-    context = "\n\n".join(
-        f"[{chunk.doc_id}:{chunk.chunk_index}]\n{chunk.text}"
-        for _, chunk in top_ranked
-    )
-    answer = await llm.generate(body.question, context)
     sources = [
         QuerySource(
             doc_id=chunk.doc_id,
@@ -114,6 +111,6 @@ async def query(
             score=score,
             text=chunk.text,
         )
-        for score, chunk in top_ranked
+        for score, chunk in result["sources"]
     ]
-    return QueryResponse(answer=answer, sources=sources)
+    return QueryResponse(answer=result["answer"], sources=sources)
